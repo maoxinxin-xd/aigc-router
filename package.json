@@ -1,0 +1,71 @@
+{
+  "name": "@miragari/aigc-router",
+  "version": "0.1.0",
+  "description": "AI-First 意图路由、参数编译、强校验自修复与无字段映射表单协议层，配合 @miragari/async-exec 与 @miragari/aigc-capabilities 使用。AI-First intent router, parameter compiler, validator-guided repair loop, and headless UI cards.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maoxinxin-xd/aigc-router.git"
+  },
+  "homepage": "https://github.com/maoxinxin-xd/aigc-router#readme",
+  "bugs": {
+    "url": "https://github.com/maoxinxin-xd/aigc-router/issues"
+  },
+  "keywords": [
+    "aigc",
+    "ai-router",
+    "intent-router",
+    "async-exec",
+    "aigc-capabilities",
+    "llm",
+    "json-schema",
+    "agentic",
+    "parameter-compiler",
+    "fallback"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "eval": "tsx scripts/eval.ts",
+    "demo": "tsx demo/server.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "@miragari/async-exec": "^0.3.0"
+  },
+  "devDependencies": {
+    "@miragari/aigc-capabilities": "^0.2.0",
+    "@miragari/async-exec": "^0.3.0",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
