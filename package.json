@@ -55,7 +55,7 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "peerDependencies": {
-    "@miragari/async-exec": "^0.3.0"
+    "@miragari/async-exec": ">=0.3.0 <1.0.0"
   },
   "devDependencies": {
     "@miragari/aigc-capabilities": "^0.2.0",
