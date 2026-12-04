@@ -1,3 +1,4 @@
+import type { CapabilityDef } from "@miragari/async-exec/core";
 import type { CapabilityCatalog } from "./catalog.js";
 import type { LlmAdapter, LlmMessage } from "./llm/types.js";
 import type {
@@ -90,6 +91,7 @@ export async function runPlan(opts: {
   policy: Required<RouterPolicy>;
   routeHints?: string;
   compileHints?: string;
+  prefilter?: (request: RouterRequest, defs: readonly CapabilityDef[]) => readonly CapabilityDef[];
 }): Promise<PlanResult> {
   const startedAt = Date.now();
   const { catalog, request, policy } = opts;
@@ -149,7 +151,12 @@ export async function runPlan(opts: {
     }
     const tRoute = Date.now();
     emit?.({ type: "route_start", scope: targetResolution.scopeCapabilityId });
-    const toc = catalog.buildTocPrompt(targetResolution.scopeCapabilityId);
+    const filteredDefs =
+      !targetResolution.scopeCapabilityId && opts.prefilter
+        ? opts.prefilter(request, catalog.defs)
+        : undefined;
+    const candidateDefs = filteredDefs && filteredDefs.length > 0 ? filteredDefs : catalog.defs;
+    const toc = catalog.buildTocPrompt(targetResolution.scopeCapabilityId, candidateDefs);
     const routeSystem = mergedRouteHints ? `${ROUTE_SYSTEM}\n\n## 业务方路由偏好\n${mergedRouteHints}` : ROUTE_SYSTEM;
     const routeUser = [
       `## 用户意图\n${request.intent}`,

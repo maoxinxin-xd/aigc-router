@@ -57,6 +57,8 @@ export type RouterEvent =
   | { type: "compile_start"; attempt: number; address: string; isRepair: boolean }
   | { type: "compile_attempt"; step: CompileAttemptTrace; summary?: string }
   | { type: "execute_start"; address: string; isReplay?: boolean }
+  | { type: "execute_submitted"; address: string; taskId: string; isReplay?: boolean }
+  | { type: "execute_progress"; address: string; taskId: string; status: Task["status"]; progress?: number }
   | { type: "execute_done"; step: ExecutionAttemptTrace };
 
 export interface MissingFieldPrompt {
@@ -153,6 +155,18 @@ export interface RunResult {
   trace: RouterTrace;
 }
 
+export interface DispatchResult {
+  status: "submitted" | "need_input" | "failed";
+  plan?: ReadyPlan;
+  needInput?: NeedInputPlan;
+  address?: string;
+  input?: Record<string, unknown>;
+  summary?: string;
+  taskId?: string;
+  error?: TaskError | { code: string; message: string; issues?: string[] };
+  trace: RouterTrace;
+}
+
 export interface RouterPolicy {
   /** 校验失败时最多让 LLM 自修的次数，默认 2 */
   maxRepairAttempts?: number;
@@ -162,22 +176,38 @@ export interface RouterPolicy {
   lockPromptByDefault?: boolean;
   /** 允许自动 Fallback 的错误规则白名单（均须为明确未扣费的错误） */
   fallbackableRules?: string[];
-  /** 等待异步任务终态的默认超时毫秒数，默认 180_000 */
+  /** 等待异步任务终态的默认超时毫秒数，默认 180_000（若能力声明了 policy.deadlineMs 则优先采用） */
   defaultWaitTimeoutMs?: number;
 }
 
-export interface RouterOptions {
+export interface CapabilityCatalogFilter {
+  /** 可选运行时过滤：只允许指定能力 ID 被路由（例如已配好 Key 的能力） */
+  enabledCapabilityIds?: string[];
+  /** 是否包含 status === "experimental" 的能力（默认 true，向后兼容） */
+  includeExperimental?: boolean;
+  /** 仅保留包含任一指定 tag 的能力 */
+  includeTags?: string[];
+  /** 排除包含任一指定 tag 的能力（如排除 "event" / "internal"） */
+  excludeTags?: string[];
+}
+
+export interface RouterExecutor {
+  submit(address: string, params: unknown, opts?: Record<string, unknown>): Promise<{ taskId: string }>;
+  wait(taskId: string, opts?: { timeoutMs?: number }): Promise<Task | undefined>;
+  cancel?(taskId: string): Promise<unknown>;
+  on?(event: "update", listener: (task: Task) => void): unknown;
+  off?(event: "update", listener: (task: Task) => void): unknown;
+}
+
+export interface RouterOptions extends CapabilityCatalogFilter {
   /** 已注册好能力的 async-exec Executor 实例（若只调 plan() 可省略） */
-  executor?: {
-    submit(address: string, params: unknown, opts?: Record<string, unknown>): Promise<{ taskId: string }>;
-    wait(taskId: string, opts?: { timeoutMs?: number }): Promise<Task | undefined>;
-  };
+  executor?: RouterExecutor;
   /** 全部可路由的能力定义 */
   capabilities: readonly CapabilityDef[];
   /** 默认 LLM 适配器 */
   llm: LlmAdapter;
-  /** 可选运行时过滤：只允许指定能力 ID 被路由（例如已配好 Key 的能力） */
-  enabledCapabilityIds?: string[];
+  /** Step 1 路由前的可选动态粗排钩子（缩小海量能力目录上下文） */
+  prefilter?: (request: RouterRequest, defs: readonly CapabilityDef[]) => readonly CapabilityDef[];
   /** 全局路由偏好提示（注入 Step 1 系统提示词，无需修改源码） */
   routeHints?: string;
   /** 全局拼参偏好提示（注入 Step 2 系统提示词，如业务术语与默认风格约定） */
@@ -229,6 +259,39 @@ export interface UiScenarioCard {
   example?: Record<string, unknown>;
 }
 
+/** 包无关的通用路由提示扩展（写在 CapabilityDef["x-routing"]） */
+export interface CapabilityRoutingHint {
+  whenToUse?: string[];
+  whenNotToUse?: string[];
+}
+
+export type UiFieldRole = "prompt" | "image" | "video" | "audio" | "ratio" | "resolution" | "duration" | "count";
+
+export interface UiCustomField {
+  name: string;
+  label?: string;
+  kind?: string;
+  required?: boolean;
+  description?: string;
+  default?: unknown;
+  options?: Array<string | { value: string; label?: string }>;
+}
+
+/** 包无关的通用 UI 提示扩展（写在 CapabilityDef["x-ui"]） */
+export interface CapabilityUiHint {
+  title?: string;
+  category?: "image" | "video" | "audio" | "model3d" | "other";
+  tagline?: string;
+  /** 隐藏不面向普通用户展示的系统/内部字段（如会话 ID） */
+  hiddenFields?: string[];
+  /** 将非标准字段名映射到通用控件角色（如 { imgRatio: "ratio" }） */
+  fieldRoles?: Record<string, UiFieldRole>;
+  /** 额外展示给用户的提示 */
+  tips?: string[];
+  /** 显式声明的业务表单字段（如复合工作流的槽位列表） */
+  fields?: UiCustomField[];
+}
+
 export interface UiCard {
   id: string;
   title: string;
@@ -237,5 +300,7 @@ export interface UiCard {
   tagline: string;
   model?: string;
   billing?: { paid?: boolean; unit?: string; notes?: string[] };
+  /** 来自 x-ui.fields 的显式业务表单字段（如有） */
+  fields?: UiCustomField[];
   scenarios: UiScenarioCard[];
 }

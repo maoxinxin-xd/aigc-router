@@ -1,7 +1,10 @@
+import type { CapabilityDef, Task, TaskError } from "@miragari/async-exec/core";
 import { CapabilityCatalog } from "./catalog.js";
 import { compileForAddress, runPlan } from "./planner.js";
 import type {
+  DispatchResult,
   PlanResult,
+  RouterExecutor,
   RouterOptions,
   RouterPolicy,
   RouterRequest,
@@ -29,24 +32,112 @@ const DEFAULT_POLICY: Required<RouterPolicy> = {
   defaultWaitTimeoutMs: 180_000,
 };
 
+function resolveWaitTimeoutMs(
+  explicitTimeoutMs: number | undefined,
+  def: CapabilityDef | undefined,
+  fallbackDefaultMs: number,
+): number {
+  if (typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs;
+  }
+  const capDeadline = def?.policy?.deadlineMs;
+  if (typeof capDeadline === "number" && Number.isFinite(capDeadline) && capDeadline > 0) {
+    return capDeadline;
+  }
+  return fallbackDefaultMs;
+}
+
+/**
+ * 判断一次失败是否明确未扣费、可安全切换备选能力：
+ * - 硬红线：上游已接单（true）或结果不明（"unknown"）绝对禁止切换；
+ * - 命中 fallbackableRules 白名单，或上游明确未接单（acceptedByUpstream === false）且非用户入参错误（fix_input）时允许切换。
+ */
+function canSafeFallback(err: TaskError | undefined, fallbackRules: ReadonlySet<string>): boolean {
+  if (!err) return false;
+  if (err.acceptedByUpstream === true || err.acceptedByUpstream === "unknown") return false;
+  if (err.rule && fallbackRules.has(err.rule)) return true;
+  if (err.acceptedByUpstream === false && err.nextAction !== "fix_input") return true;
+  return false;
+}
+
+async function waitTaskWithObservability(opts: {
+  executor: RouterExecutor;
+  taskId: string;
+  address: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onEvent?: RouterRequest["onEvent"];
+}): Promise<Task | undefined> {
+  const { executor, taskId, address, timeoutMs, signal, onEvent } = opts;
+
+  let lastProgress: number | undefined;
+  let lastStatus: Task["status"] | undefined;
+  const onUpdate = (t: Task) => {
+    if (t.id !== taskId) return;
+    if (t.progress !== lastProgress || t.status !== lastStatus) {
+      lastProgress = t.progress;
+      lastStatus = t.status;
+      onEvent?.({
+        type: "execute_progress",
+        address,
+        taskId,
+        status: t.status,
+        ...(t.progress !== undefined ? { progress: t.progress } : {}),
+      });
+    }
+  };
+
+  if (onEvent && typeof executor.on === "function") {
+    executor.on("update", onUpdate);
+  }
+
+  const onAbort = () => {
+    if (typeof executor.cancel === "function") {
+      void executor.cancel(taskId).catch(() => {});
+    }
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    return await executor.wait(taskId, { timeoutMs });
+  } finally {
+    if (onEvent && typeof executor.off === "function") {
+      executor.off("update", onUpdate);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export interface AigcRouter {
   readonly catalog: CapabilityCatalog;
   /** 生成给前端渲染 Tab/通用控件的轻量卡片（零字段映射） */
   uiCards(): UiCard[];
   /** 只规划与本地强校验（不花厂商费用） */
   plan(request: RouterRequest): Promise<PlanResult>;
+  /** 规划并仅提交至 async-exec（立刻返回 taskId，不阻塞等待终态，适合长任务/异步工作流） */
+  dispatch(request: RouterRequest): Promise<DispatchResult>;
   /** 规划 + 执行 + 未扣费失败自动安全 Fallback（unknown 严格熔断） */
   run(request: RouterRequest): Promise<RunResult>;
   /** 零 LLM 成本原样重跑：直接复用之前已校验通过的 (address, input) */
   replay(
     address: string,
     input: Record<string, unknown>,
-    opts?: { waitTimeoutMs?: number; onEvent?: RouterRequest["onEvent"] },
+    opts?: { waitTimeoutMs?: number; signal?: AbortSignal; onEvent?: RouterRequest["onEvent"] },
   ): Promise<RunResult>;
 }
 
 export function createRouter(opts: RouterOptions): AigcRouter {
-  const catalog = new CapabilityCatalog(opts.capabilities, opts.enabledCapabilityIds);
+  const catalog = new CapabilityCatalog(opts.capabilities, {
+    enabledCapabilityIds: opts.enabledCapabilityIds,
+    includeExperimental: opts.includeExperimental,
+    includeTags: opts.includeTags,
+    excludeTags: opts.excludeTags,
+  });
   const policy: Required<RouterPolicy> = {
     ...DEFAULT_POLICY,
     ...(opts.policy ?? {}),
@@ -69,13 +160,64 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         policy,
         routeHints: opts.routeHints,
         compileHints: opts.compileHints,
+        prefilter: opts.prefilter,
       });
+    },
+
+    async dispatch(request: RouterRequest): Promise<DispatchResult> {
+      const startedAt = Date.now();
+      const plan = await runPlan({
+        catalog,
+        llm: request.llm ?? opts.llm,
+        request,
+        policy,
+        routeHints: opts.routeHints,
+        compileHints: opts.compileHints,
+        prefilter: opts.prefilter,
+      });
+
+      if (plan.status === "need_input") {
+        return { status: "need_input", needInput: plan, address: plan.address, summary: plan.summary, trace: plan.trace };
+      }
+      if (plan.status === "failed") {
+        return {
+          status: "failed",
+          address: plan.address,
+          error: { code: "PLAN_FAILED", message: plan.message, issues: plan.issues },
+          trace: plan.trace,
+        };
+      }
+      if (!opts.executor) {
+        return {
+          status: "failed",
+          plan,
+          address: plan.address,
+          input: plan.input,
+          summary: plan.summary,
+          error: { code: "NO_EXECUTOR", message: "未配置 async-exec executor，请改用 plan() 或传入 executor" },
+          trace: plan.trace,
+        };
+      }
+
+      request.onEvent?.({ type: "execute_start", address: plan.address });
+      const { taskId } = await opts.executor.submit(plan.address, plan.input);
+      request.onEvent?.({ type: "execute_submitted", address: plan.address, taskId });
+      plan.trace.totalDurationMs = Date.now() - startedAt;
+      return {
+        status: "submitted",
+        plan,
+        address: plan.address,
+        input: plan.input,
+        summary: plan.summary,
+        taskId,
+        trace: plan.trace,
+      };
     },
 
     async replay(
       address: string,
       input: Record<string, unknown>,
-      replayOpts?: { waitTimeoutMs?: number; onEvent?: RouterRequest["onEvent"] },
+      replayOpts?: { waitTimeoutMs?: number; signal?: AbortSignal; onEvent?: RouterRequest["onEvent"] },
     ): Promise<RunResult> {
       const startedAt = Date.now();
       const trace = {
@@ -94,10 +236,20 @@ export function createRouter(opts: RouterOptions): AigcRouter {
           trace,
         };
       }
+      const def = catalog.resolve(address)?.def;
+      const waitTimeoutMs = resolveWaitTimeoutMs(replayOpts?.waitTimeoutMs, def, policy.defaultWaitTimeoutMs);
       const tExec = Date.now();
       replayOpts?.onEvent?.({ type: "execute_start", address, isReplay: true });
       const { taskId } = await opts.executor.submit(address, input);
-      const task = await opts.executor.wait(taskId, { timeoutMs: replayOpts?.waitTimeoutMs ?? policy.defaultWaitTimeoutMs });
+      replayOpts?.onEvent?.({ type: "execute_submitted", address, taskId, isReplay: true });
+      const task = await waitTaskWithObservability({
+        executor: opts.executor,
+        taskId,
+        address,
+        timeoutMs: waitTimeoutMs,
+        signal: replayOpts?.signal,
+        onEvent: replayOpts?.onEvent,
+      });
       const status = task?.status === "succeeded" ? "succeeded" : task?.status === "unknown" ? "unknown" : "failed";
       const step = {
         address,
@@ -129,6 +281,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         policy,
         routeHints: opts.routeHints,
         compileHints: opts.compileHints,
+        prefilter: opts.prefilter,
       });
 
       if (plan.status === "need_input") {
@@ -155,7 +308,6 @@ export function createRouter(opts: RouterOptions): AigcRouter {
       }
 
       const allowFallback = request.allowFallback ?? policy.maxFallbacks > 0;
-      const waitTimeoutMs = request.waitTimeoutMs ?? policy.defaultWaitTimeoutMs;
       const llm = request.llm ?? opts.llm;
       const lockPrompt = request.allowPromptRewrite === true ? false : policy.lockPromptByDefault;
       const vault = createVault({ prompt: request.prompt, lockPrompt, assets: request.assets });
@@ -166,10 +318,20 @@ export function createRouter(opts: RouterOptions): AigcRouter {
       let fallbackUsed = 0;
 
       while (true) {
+        const currentDef = catalog.resolve(currentPlan.address)?.def;
+        const waitTimeoutMs = resolveWaitTimeoutMs(request.waitTimeoutMs, currentDef, policy.defaultWaitTimeoutMs);
         const tExec = Date.now();
         request.onEvent?.({ type: "execute_start", address: currentPlan.address });
         const { taskId } = await opts.executor.submit(currentPlan.address, currentPlan.input);
-        const task = await opts.executor.wait(taskId, { timeoutMs: waitTimeoutMs });
+        request.onEvent?.({ type: "execute_submitted", address: currentPlan.address, taskId });
+        const task = await waitTaskWithObservability({
+          executor: opts.executor,
+          taskId,
+          address: currentPlan.address,
+          timeoutMs: waitTimeoutMs,
+          signal: request.signal,
+          onEvent: request.onEvent,
+        });
 
         if (task?.status === "succeeded") {
           const step = {
@@ -220,11 +382,13 @@ export function createRouter(opts: RouterOptions): AigcRouter {
 
         const err = task?.error;
         const canFallback =
+          !request.signal?.aborted &&
           allowFallback &&
           fallbackUsed < policy.maxFallbacks &&
-          Boolean(err?.rule && fallbackRules.has(err.rule));
+          canSafeFallback(err, fallbackRules);
 
         const nextAddress = canFallback ? fallbackQueue.find((addr) => !tried.has(addr)) : undefined;
+        const reasonTag = err?.rule ?? err?.code ?? "unknown_error";
 
         const failStep = {
           address: currentPlan.address,
@@ -232,7 +396,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
           status: "failed" as const,
           error: err,
           fallbackTriggered: Boolean(nextAddress),
-          ...(nextAddress ? { fallbackReason: `上游未扣费失败 (${err?.rule})，自动切换至 ${nextAddress}` } : {}),
+          ...(nextAddress ? { fallbackReason: `上游未扣费失败 (${reasonTag})，自动切换至 ${nextAddress}` } : {}),
           durationMs: Date.now() - tExec,
         };
         plan.trace.executionAttempts.push(failStep);
@@ -267,7 +431,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
           trace: plan.trace,
           startedAt,
           compileHints: [opts.compileHints, request.compileHints].filter(Boolean).join("\n").trim() || undefined,
-          extraContext: `备选容灾：原能力 ${currentPlan.address} 因 "${err?.rule ?? err?.code}" 失败（${err?.message ?? ""}），现在改为使用 ${nextAddress} 完成同样需求。`,
+          extraContext: `备选容灾：原能力 ${currentPlan.address} 因 "${reasonTag}" 失败（${err?.message ?? ""}），现在改为使用 ${nextAddress} 完成同样需求。`,
         });
 
         if (nextPlan.status !== "ready") {

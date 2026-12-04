@@ -1,4 +1,5 @@
 import type { CapabilityDef } from "@miragari/async-exec/core";
+import type { CapabilityCatalogFilter, CapabilityRoutingHint } from "./types.js";
 import { formatAddress, listAddresses, parseAddress, projectScenario } from "./validator.js";
 
 export interface CatalogEntry {
@@ -10,9 +11,24 @@ export class CapabilityCatalog {
   private readonly byId = new Map<string, CapabilityDef>();
   readonly defs: CapabilityDef[];
 
-  constructor(capabilities: readonly CapabilityDef[], enabledIds?: string[]) {
-    const allow = enabledIds ? new Set(enabledIds) : undefined;
-    this.defs = capabilities.filter((d) => (!allow || allow.has(d.id)) && d.status !== "deprecated");
+  constructor(capabilities: readonly CapabilityDef[], filterOrEnabledIds?: string[] | CapabilityCatalogFilter) {
+    const filter: CapabilityCatalogFilter = Array.isArray(filterOrEnabledIds)
+      ? { enabledCapabilityIds: filterOrEnabledIds }
+      : (filterOrEnabledIds ?? {});
+    const allow = filter.enabledCapabilityIds ? new Set(filter.enabledCapabilityIds) : undefined;
+    const includeExperimental = filter.includeExperimental ?? true;
+    const includeTags = filter.includeTags?.length ? new Set(filter.includeTags) : undefined;
+    const excludeTags = filter.excludeTags?.length ? new Set(filter.excludeTags) : undefined;
+
+    this.defs = capabilities.filter((d) => {
+      if (d.status === "deprecated") return false;
+      if (!includeExperimental && d.status === "experimental") return false;
+      if (allow && !allow.has(d.id)) return false;
+      const tags = d.tags ?? [];
+      if (includeTags && !tags.some((t) => includeTags.has(t))) return false;
+      if (excludeTags && tags.some((t) => excludeTags.has(t))) return false;
+      return true;
+    });
     for (const d of this.defs) this.byId.set(d.id, d);
   }
 
@@ -36,16 +52,24 @@ export class CapabilityCatalog {
     return this.defs.flatMap((d) => listAddresses(d));
   }
 
-  /** 生成给 Step 1 路由用的紧凑目录（可限定只看单个能力下的场景） */
-  buildTocPrompt(onlyCapabilityId?: string): string {
-    const list = onlyCapabilityId ? this.defs.filter((d) => d.id === onlyCapabilityId) : this.defs;
+  /** 生成给 Step 1 路由用的紧凑目录（可限定单能力或外部粗排后的子集） */
+  buildTocPrompt(onlyCapabilityId?: string, subset?: readonly CapabilityDef[]): string {
+    const source = subset ?? this.defs;
+    const list = onlyCapabilityId ? source.filter((d) => d.id === onlyCapabilityId) : source;
     const lines: string[] = [];
 
     for (const def of list) {
       const tags = (def.tags ?? []).join("/");
       const billing = def["x-billing"] as { unit?: string } | undefined;
+      const routing = def["x-routing"] as CapabilityRoutingHint | undefined;
       lines.push(`### ${def.id} [${tags}]${billing?.unit ? ` (计费单位: ${billing.unit})` : ""}`);
       if (def.description) lines.push(def.description);
+      if (routing?.whenToUse?.length) {
+        lines.push(`适用：${routing.whenToUse.join("；")}`);
+      }
+      if (routing?.whenNotToUse?.length) {
+        lines.push(`不适用：${routing.whenNotToUse.join("；")}`);
+      }
       if (def.scenarios) {
         lines.push("可选场景（必须以 `id#scenario` 形式选择）：");
         for (const [name, sc] of Object.entries(def.scenarios)) {

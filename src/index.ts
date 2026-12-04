@@ -28,7 +28,11 @@ export type {
 } from "./llm/types.js";
 export type {
   AssetKind,
+  CapabilityCatalogFilter,
+  CapabilityRoutingHint,
+  CapabilityUiHint,
   CompileAttemptTrace,
+  DispatchResult,
   ExecutionAttemptTrace,
   FailedPlan,
   InputAsset,
@@ -38,12 +42,15 @@ export type {
   ReadyPlan,
   RouteTraceStep,
   RouterEvent,
+  RouterExecutor,
   RouterOptions,
   RouterPolicy,
   RouterRequest,
   RouterTrace,
   RunResult,
   UiCard,
+  UiCustomField,
+  UiFieldRole,
   UiScenarioCard,
   UniversalFormState,
 } from "./types.js";

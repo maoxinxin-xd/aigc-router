@@ -1,8 +1,25 @@
 import type { CapabilityDef, JsonSchema } from "@miragari/async-exec/core";
-import type { UiCard, UiScenarioCard } from "./types.js";
+import type { CapabilityUiHint, UiCard, UiFieldRole, UiScenarioCard } from "./types.js";
 import { projectScenario } from "./validator.js";
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function getUiHint(def: CapabilityDef): CapabilityUiHint | undefined {
+  const raw = def["x-ui"];
+  return isObj(raw) ? (raw as CapabilityUiHint) : undefined;
+}
+
+function findFieldByRole(
+  props: Record<string, JsonSchema>,
+  hint: CapabilityUiHint | undefined,
+  role: UiFieldRole,
+): { name: string; schema: JsonSchema } | undefined {
+  if (!hint?.fieldRoles) return undefined;
+  for (const [name, r] of Object.entries(hint.fieldRoles)) {
+    if (r === role && name in props) return { name, schema: props[name]! };
+  }
+  return undefined;
+}
 
 const SCENARIO_LABELS: Record<string, string> = {
   generate: "生成 / 融合",
@@ -54,14 +71,27 @@ function hasPattern(prop: unknown): boolean {
 
 function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenarioCard {
   const projected = projectScenario(def, scenarioName);
-  const props = isObj(projected.schema.properties) ? (projected.schema.properties as Record<string, JsonSchema>) : {};
+  const uiHint = getUiHint(def);
+  const hidden = new Set(uiHint?.hiddenFields ?? []);
+  const rawProps = isObj(projected.schema.properties) ? (projected.schema.properties as Record<string, JsonSchema>) : {};
+  const props: Record<string, JsonSchema> = {};
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (!hidden.has(k)) props[k] = v;
+  }
   const required = new Set(Array.isArray(projected.schema.required) ? (projected.schema.required as string[]) : []);
   const scMeta = scenarioName && def.scenarios ? def.scenarios[scenarioName] : undefined;
-  const schemaText = JSON.stringify(projected.schema);
+  const schemaText = JSON.stringify({ ...projected.schema, properties: props });
 
   // 1) Prompt
-  const hasPromptField = "prompt" in props || "text" in props || "messages" in props || "contents" in props || "content" in props;
-  const promptRequired = required.has("prompt") || required.has("text") || required.has("messages") || required.has("contents");
+  const rolePrompt = findFieldByRole(props, uiHint, "prompt");
+  const hasPromptField =
+    Boolean(rolePrompt) || "prompt" in props || "text" in props || "messages" in props || "contents" in props || "content" in props;
+  const promptRequired =
+    (rolePrompt ? required.has(rolePrompt.name) : false) ||
+    required.has("prompt") ||
+    required.has("text") ||
+    required.has("messages") ||
+    required.has("contents");
   const prompt: UiScenarioCard["controls"]["prompt"] = !hasPromptField
     ? "hidden"
     : promptRequired
@@ -73,8 +103,13 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
   let videos: UiScenarioCard["controls"]["videos"];
   let audios: UiScenarioCard["controls"]["audios"];
 
-  if ("image" in props || "images" in props) {
-    const imgProp = props.image ?? props.images;
+  const roleImage = findFieldByRole(props, uiHint, "image");
+  const roleVideo = findFieldByRole(props, uiHint, "video");
+  const roleAudio = findFieldByRole(props, uiHint, "audio");
+
+  if (roleImage || "image" in props || "images" in props) {
+    const imgKey = roleImage?.name ?? ("image" in props ? "image" : "images");
+    const imgProp = roleImage?.schema ?? props.image ?? props.images;
     const isArr = isObj(imgProp) && imgProp.type === "array";
     const maxItems = isArr && typeof imgProp.maxItems === "number" ? imgProp.maxItems : undefined;
     const oneOfMax =
@@ -82,7 +117,7 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
         ? imgProp.oneOf.find((b) => isObj(b) && typeof b.maxItems === "number")?.maxItems
         : undefined;
     const max = typeof maxItems === "number" ? maxItems : typeof oneOfMax === "number" ? Number(oneOfMax) : 1;
-    const min = required.has("image") || required.has("images") ? 1 : 0;
+    const min = required.has(imgKey) || required.has("image") || required.has("images") ? 1 : 0;
     const roles = "image_tail" in props ? ["首帧", "尾帧"] : undefined;
     images = { min, max: "image_tail" in props ? 2 : max, ...(roles ? { roles } : {}) };
   } else if ("media" in props || "content" in props || "messages" in props || "contents" in props) {
@@ -103,10 +138,22 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
       audios = { min: 0, max: 3 };
     }
   }
+  if (!videos && roleVideo) {
+    const isArr = isObj(roleVideo.schema) && roleVideo.schema.type === "array";
+    const max = isArr && typeof roleVideo.schema.maxItems === "number" ? roleVideo.schema.maxItems : 1;
+    videos = { min: required.has(roleVideo.name) ? 1 : 0, max };
+  }
+  if (!audios && roleAudio) {
+    const isArr = isObj(roleAudio.schema) && roleAudio.schema.type === "array";
+    const max = isArr && typeof roleAudio.schema.maxItems === "number" ? roleAudio.schema.maxItems : 1;
+    audios = { min: required.has(roleAudio.name) ? 1 : 0, max };
+  }
 
   // 3) Ratio & Resolution / Size
-  const ratioProp = props.ratio ?? props.aspect_ratio ?? props.aspectRatio;
-  const resProp = props.resolution ?? props.imageSize ?? props.size;
+  const roleRatio = findFieldByRole(props, uiHint, "ratio");
+  const roleRes = findFieldByRole(props, uiHint, "resolution");
+  const ratioProp = roleRatio?.schema ?? props.ratio ?? props.aspect_ratio ?? props.aspectRatio;
+  const resProp = roleRes?.schema ?? props.resolution ?? props.imageSize ?? props.size;
   const ratioPresets = collectEnumStrings(ratioProp);
   const resPresets = collectEnumStrings(resProp);
   const allowCustomSize = Boolean("size" in props && hasPattern(props.size));
@@ -128,7 +175,7 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
     : undefined;
 
   // 4) Duration
-  const durProp = props.duration;
+  const durProp = findFieldByRole(props, uiHint, "duration")?.schema ?? props.duration;
   const duration: UiScenarioCard["controls"]["duration"] | undefined = durProp
     ? {
         show: true,
@@ -139,7 +186,7 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
     : undefined;
 
   // 5) Count
-  const countProp = props.n;
+  const countProp = findFieldByRole(props, uiHint, "count")?.schema ?? props.n;
   const count: UiScenarioCard["controls"]["count"] | undefined = countProp
     ? {
         show: true,
@@ -149,7 +196,7 @@ function deriveScenarioCard(def: CapabilityDef, scenarioName?: string): UiScenar
     : undefined;
 
   // 6) Hints for free-form extraNotes（告诉用户哪些特色参数可以直接用人话写在备注里）
-  const tips: string[] = [];
+  const tips: string[] = [...(uiHint?.tips ?? [])];
   if ("watermark" in props) tips.push("可写「不要水印」");
   if ("layer_decomposition_options" in props) tips.push("可写「拆成 N 个图层」「开启文字识别」");
   if ("output_format" in props) tips.push(`输出格式可选：${(collectEnumStrings(props.output_format) ?? []).join("/")}`);
@@ -188,10 +235,11 @@ export function buildUiCards(capabilities: readonly CapabilityDef[]): UiCard[] {
   return capabilities
     .filter((d) => d.status !== "deprecated")
     .map((def) => {
+      const uiHint = getUiHint(def);
       const scenarios = def.scenarios
         ? Object.keys(def.scenarios).map((name) => deriveScenarioCard(def, name))
         : [deriveScenarioCard(def, undefined)];
-      const title = def.id
+      const fallbackTitle = def.id
         .replace(/^(image|video|audio|model3d)\./, "")
         .split("-")
         .map((w) => (w.length ? w[0]!.toUpperCase() + w.slice(1) : w))
@@ -202,12 +250,13 @@ export function buildUiCards(capabilities: readonly CapabilityDef[]): UiCard[] {
 
       return {
         id: def.id,
-        title,
-        category: inferCategory(def),
+        title: uiHint?.title ?? fallbackTitle,
+        category: uiHint?.category ?? inferCategory(def),
         tags: def.tags ?? [],
-        tagline: desc.split("。")[0] ?? desc,
+        tagline: uiHint?.tagline ?? (desc.split("。")[0] ?? desc),
         ...(model ? { model } : {}),
         ...(billing ? { billing } : {}),
+        ...(uiHint?.fields?.length ? { fields: uiHint.fields } : {}),
         scenarios,
       };
     });

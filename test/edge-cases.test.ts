@@ -53,17 +53,22 @@ describe("边界条件、事件流、取消信号、偏好注入与 HTTP 重试"
     const router = createRouter({ executor, capabilities: [seedream55], llm });
     const res = await router.run({ intent: "画一只白猫", onEvent });
     assert.equal(res.status, "succeeded");
-    assert.deepEqual(events, [
-      "vault",
-      "route_start",
-      "route_done",
-      "compile_start(1,repair=false)",
-      "compile_attempt(validation_failed)",
-      "compile_start(2,repair=true)",
-      "compile_attempt(ready)",
-      "execute_start",
-      "execute_done(succeeded)",
-    ]);
+    assert.ok(events.includes("execute_progress"));
+    assert.deepEqual(
+      events.filter((e) => e !== "execute_progress"),
+      [
+        "vault",
+        "route_start",
+        "route_done",
+        "compile_start(1,repair=false)",
+        "compile_attempt(validation_failed)",
+        "compile_start(2,repair=true)",
+        "compile_attempt(ready)",
+        "execute_start",
+        "execute_submitted",
+        "execute_done(succeeded)",
+      ],
+    );
   });
 
   it("自由对话未锁定 prompt 时，系统提示中不含 $PROMPT；routeHints 与 compileHints 正确叠加注入", async () => {

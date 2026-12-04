@@ -2,6 +2,20 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)（0.x 阶段次版本号可能包含不兼容变更）。
 
+## [0.2.0] — 2026-12-04
+
+### 新增 / Added
+
+- **长任务与非阻塞提交支持**：
+  - 新增 `router.dispatch(request)`，完成规划校验并提交至 `async-exec` 后立刻返回 `{ status: "submitted", taskId, ... }`，不阻塞等待终态；
+  - `run()` 与 `replay()` 自动优先采用目标能力声明的 `policy.deadlineMs` 作为等待上限，并在等待期间透传 `execute_submitted`、`execute_progress` 实时进度事件以及 `AbortSignal` 取消联动（自动调用 `executor.cancel(taskId)`）。
+- **大规模能力目录治理**：`CapabilityCatalog` 与 `RouterOptions` 支持 `includeExperimental`、`includeTags`、`excludeTags` 与动态 `prefilter` 粗排钩子，Step 1 目录自动读取通用的 `x-routing`（`whenToUse` / `whenNotToUse`）。
+- **包无关通用 UI 协议 (`x-ui`)**：`buildUiCards()` 优先读取 `CapabilityDef["x-ui"]`（`title`、`category`、`tagline`、`hiddenFields`、`fieldRoles`、`tips`、`fields`），兼容任意能力包与固化工作流能力。
+
+### 改进 / Changed
+
+- **基于标准语义的安全 Fallback**：`run()` 结合 `TaskError.acceptedByUpstream` 判断未扣费失败（`acceptedByUpstream === false` 且 `nextAction !== "fix_input"` 时自动允许跨能力/跨 Driver 安全切换；`acceptedByUpstream === true | "unknown"` 严格禁止切换）。
+
 ## 0.1.0 — 2026-12-03
 
 首个开源版本，配合 `@miragari/async-exec`（≥ 0.3.0）与 `@miragari/aigc-capabilities`（≥ 0.2.0）使用。
