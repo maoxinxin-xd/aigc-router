@@ -1,6 +1,6 @@
 {
   "name": "@miragari/aigc-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI-First 意图路由、参数编译、强校验自修复与无字段映射表单协议层，配合 @miragari/async-exec 与 @miragari/aigc-capabilities 使用。AI-First intent router, parameter compiler, validator-guided repair loop, and headless UI cards.",
   "license": "MIT",
   "type": "module",
