@@ -50,9 +50,10 @@
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
+    "check:portable": "tsx scripts/check-portable.ts",
     "eval": "tsx scripts/eval.ts",
     "demo": "tsx demo/server.ts",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm test && npm run check:portable && npm run build"
   },
   "peerDependencies": {
     "@miragari/async-exec": ">=0.3.0 <1.0.0"

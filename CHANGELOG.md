@@ -2,6 +2,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)（0.x 阶段次版本号可能包含不兼容变更）。
 
+## [0.3.0] — 2026-12-07
+
+### 新增 / Added
+
+- **多租户 / BYOK 作用域与请求级能力白名单透传**：
+  - `RouterRequest` 新增 `executionScope?: TaskScope`、`clientRequestId?: string`、`enabledCapabilityIds?: string[]`（与 router 级目录取交集，`CapabilityCatalog` 同步新增 `narrow()` 方法）。
+  - 新增并导出 `ReplayOptions`，`router.replay()` 同步支持透传 `executionScope` 与 `clientRequestId`。
+  - `router.run()` 触发未扣费容灾 Fallback 时自动给 `clientRequestId` 拼接 `:fbN` 后缀防去重键冲突。
+- **无状态网关提交模式（`dispatchMode: "submitNow"`）**：
+  - `RouterExecutor` 对齐 `@miragari/async-exec >= 0.5.0` 的 `SubmitOptions`、`submitNow?` 与 `pollOnce?`。
+  - `RouterOptions` 新增 `dispatchMode?: "submit" | "submitNow"`；在无状态多实例网关中设 `"submitNow"` 时，`dispatch()` 一次直达上游拿到 `remoteId`（或同步终态）并在 `DispatchResult.task` 返回。
+- **浏览器可移植性自动化门禁**：新增 `npm run check:portable` 纳入 `prepublishOnly`。
+
 ## [0.2.0] — 2026-12-04
 
 ### 新增 / Added

@@ -1,4 +1,4 @@
-import type { CapabilityDef, Task, TaskError } from "@miragari/async-exec/core";
+import type { CapabilityDef, PollOnceOptions, SubmitOptions, Task, TaskError, TaskScope } from "@miragari/async-exec/core";
 import type { LlmAdapter, LlmUsage } from "./llm/types.js";
 
 export type AssetKind = "image" | "video" | "audio";
@@ -36,9 +36,15 @@ export interface RouterRequest {
   allowPromptRewrite?: boolean;
   /** 是否允许在未扣费失败时自动切换备选能力（默认沿用 router policy） */
   allowFallback?: boolean;
-  /** 额外透传给 executor.submit() 的客户端幂等键或等待超时 */
+  /** 额外透传给 executor.wait() 的等待超时 */
   waitTimeoutMs?: number;
-  /** 单次请求可临时覆盖的 LLM（例如前端切换模型对比） */
+  /** 透传给 async-exec 的非敏感任务作用域（如 `{ tenantId, channelId }`） */
+  executionScope?: TaskScope;
+  /** 透传给 async-exec 的幂等请求 ID（Fallback 重试备选能力时自动拼接候选序号防冲突） */
+  clientRequestId?: string;
+  /** 请求级能力白名单（与 router 级目录取交集，用于按当前租户已配渠道动态裁剪路由范围） */
+  enabledCapabilityIds?: string[];
+  /** 单次请求可临时覆盖的 LLM（例如前端切换模型对比或用户 BYOK LLM） */
   llm?: LlmAdapter;
   /** 可选路由偏好提示（叠加在 router 级 routeHints 之后），如“优先预算低的模型” */
   routeHints?: string;
@@ -163,8 +169,20 @@ export interface DispatchResult {
   input?: Record<string, unknown>;
   summary?: string;
   taskId?: string;
+  /** 当使用 `dispatchMode: "submitNow"` 时附带最新任务快照（含 remoteId 或同步结果） */
+  task?: Task;
   error?: TaskError | { code: string; message: string; issues?: string[] };
   trace: RouterTrace;
+}
+
+export interface ReplayOptions {
+  waitTimeoutMs?: number;
+  /** 透传给 async-exec 的非敏感任务作用域（如 `{ tenantId, channelId }`） */
+  executionScope?: TaskScope;
+  /** 透传给 async-exec 的幂等请求 ID */
+  clientRequestId?: string;
+  signal?: AbortSignal;
+  onEvent?: RouterRequest["onEvent"];
 }
 
 export interface RouterPolicy {
@@ -191,8 +209,14 @@ export interface CapabilityCatalogFilter {
   excludeTags?: string[];
 }
 
+export type RouterDispatchMode = "submit" | "submitNow";
+
 export interface RouterExecutor {
-  submit(address: string, params: unknown, opts?: Record<string, unknown>): Promise<{ taskId: string }>;
+  submit(address: string, params: unknown, opts?: SubmitOptions): Promise<{ taskId: string }>;
+  /** 可选：无状态立即提交（async-exec >=0.5.0），配合 `dispatchMode: "submitNow"` 使用 */
+  submitNow?(address: string, params: unknown, opts?: SubmitOptions): Promise<Task>;
+  /** 可选：无状态按需懒轮询（async-exec >=0.5.0） */
+  pollOnce?(taskId: string, opts?: PollOnceOptions): Promise<Task | undefined>;
   wait(taskId: string, opts?: { timeoutMs?: number }): Promise<Task | undefined>;
   cancel?(taskId: string): Promise<unknown>;
   on?(event: "update", listener: (task: Task) => void): unknown;
@@ -202,6 +226,12 @@ export interface RouterExecutor {
 export interface RouterOptions extends CapabilityCatalogFilter {
   /** 已注册好能力的 async-exec Executor 实例（若只调 plan() 可省略） */
   executor?: RouterExecutor;
+  /**
+   * `dispatch()` 提交模式：
+   * - `"submit"`（默认）：调用 `executor.submit()`（适用于 worker 模式后台队列）
+   * - `"submitNow"`：调用 `executor.submitNow()` 立即发上游拿到 `remoteId` 或同步结果（适用于无状态多实例网关）
+   */
+  dispatchMode?: RouterDispatchMode;
   /** 全部可路由的能力定义 */
   capabilities: readonly CapabilityDef[];
   /** 默认 LLM 适配器 */

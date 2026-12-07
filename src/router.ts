@@ -1,9 +1,10 @@
-import type { CapabilityDef, Task, TaskError } from "@miragari/async-exec/core";
+import { isTerminal, type CapabilityDef, type SubmitOptions, type Task, type TaskError } from "@miragari/async-exec/core";
 import { CapabilityCatalog } from "./catalog.js";
 import { compileForAddress, runPlan } from "./planner.js";
 import type {
   DispatchResult,
   PlanResult,
+  ReplayOptions,
   RouterExecutor,
   RouterOptions,
   RouterPolicy,
@@ -113,13 +114,24 @@ async function waitTaskWithObservability(opts: {
   }
 }
 
+function buildSubmitOptions(
+  executionScope: SubmitOptions["scope"],
+  clientRequestId: string | undefined,
+): SubmitOptions | undefined {
+  if (executionScope === undefined && clientRequestId === undefined) return undefined;
+  return {
+    ...(executionScope !== undefined ? { scope: executionScope } : {}),
+    ...(clientRequestId !== undefined ? { clientRequestId } : {}),
+  };
+}
+
 export interface AigcRouter {
   readonly catalog: CapabilityCatalog;
   /** 生成给前端渲染 Tab/通用控件的轻量卡片（零字段映射） */
   uiCards(): UiCard[];
   /** 只规划与本地强校验（不花厂商费用） */
   plan(request: RouterRequest): Promise<PlanResult>;
-  /** 规划并仅提交至 async-exec（立刻返回 taskId，不阻塞等待终态，适合长任务/异步工作流） */
+  /** 规划并仅提交至 async-exec（立刻返回 taskId，不阻塞等待终态，适合长任务/异步工作流/无状态网关） */
   dispatch(request: RouterRequest): Promise<DispatchResult>;
   /** 规划 + 执行 + 未扣费失败自动安全 Fallback（unknown 严格熔断） */
   run(request: RouterRequest): Promise<RunResult>;
@@ -127,7 +139,7 @@ export interface AigcRouter {
   replay(
     address: string,
     input: Record<string, unknown>,
-    opts?: { waitTimeoutMs?: number; signal?: AbortSignal; onEvent?: RouterRequest["onEvent"] },
+    opts?: ReplayOptions,
   ): Promise<RunResult>;
 }
 
@@ -138,12 +150,16 @@ export function createRouter(opts: RouterOptions): AigcRouter {
     includeTags: opts.includeTags,
     excludeTags: opts.excludeTags,
   });
+  const dispatchMode = opts.dispatchMode ?? "submit";
   const policy: Required<RouterPolicy> = {
     ...DEFAULT_POLICY,
     ...(opts.policy ?? {}),
     fallbackableRules: opts.policy?.fallbackableRules ?? DEFAULT_FALLBACKABLE_RULES,
   };
   const fallbackRules = new Set(policy.fallbackableRules);
+
+  const catalogFor = (request: RouterRequest): CapabilityCatalog =>
+    request.enabledCapabilityIds !== undefined ? catalog.narrow(request.enabledCapabilityIds) : catalog;
 
   return {
     catalog,
@@ -154,7 +170,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
 
     async plan(request: RouterRequest): Promise<PlanResult> {
       return runPlan({
-        catalog,
+        catalog: catalogFor(request),
         llm: request.llm ?? opts.llm,
         request,
         policy,
@@ -166,8 +182,9 @@ export function createRouter(opts: RouterOptions): AigcRouter {
 
     async dispatch(request: RouterRequest): Promise<DispatchResult> {
       const startedAt = Date.now();
+      const activeCatalog = catalogFor(request);
       const plan = await runPlan({
-        catalog,
+        catalog: activeCatalog,
         llm: request.llm ?? opts.llm,
         request,
         policy,
@@ -199,8 +216,21 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         };
       }
 
+      const submitOpts = buildSubmitOptions(request.executionScope, request.clientRequestId);
       request.onEvent?.({ type: "execute_start", address: plan.address });
-      const { taskId } = await opts.executor.submit(plan.address, plan.input);
+      let taskId: string;
+      let task: Task | undefined;
+      if (dispatchMode === "submitNow" && typeof opts.executor.submitNow === "function") {
+        task = submitOpts
+          ? await opts.executor.submitNow(plan.address, plan.input, submitOpts)
+          : await opts.executor.submitNow(plan.address, plan.input);
+        taskId = task.id;
+      } else {
+        const res = submitOpts
+          ? await opts.executor.submit(plan.address, plan.input, submitOpts)
+          : await opts.executor.submit(plan.address, plan.input);
+        taskId = res.taskId;
+      }
       request.onEvent?.({ type: "execute_submitted", address: plan.address, taskId });
       plan.trace.totalDurationMs = Date.now() - startedAt;
       return {
@@ -210,6 +240,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         input: plan.input,
         summary: plan.summary,
         taskId,
+        ...(task ? { task } : {}),
         trace: plan.trace,
       };
     },
@@ -217,7 +248,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
     async replay(
       address: string,
       input: Record<string, unknown>,
-      replayOpts?: { waitTimeoutMs?: number; signal?: AbortSignal; onEvent?: RouterRequest["onEvent"] },
+      replayOpts?: ReplayOptions,
     ): Promise<RunResult> {
       const startedAt = Date.now();
       const trace = {
@@ -238,18 +269,34 @@ export function createRouter(opts: RouterOptions): AigcRouter {
       }
       const def = catalog.resolve(address)?.def;
       const waitTimeoutMs = resolveWaitTimeoutMs(replayOpts?.waitTimeoutMs, def, policy.defaultWaitTimeoutMs);
+      const submitOpts = buildSubmitOptions(replayOpts?.executionScope, replayOpts?.clientRequestId);
       const tExec = Date.now();
       replayOpts?.onEvent?.({ type: "execute_start", address, isReplay: true });
-      const { taskId } = await opts.executor.submit(address, input);
+      let taskId: string;
+      let immediateTask: Task | undefined;
+      if (dispatchMode === "submitNow" && typeof opts.executor.submitNow === "function") {
+        immediateTask = submitOpts
+          ? await opts.executor.submitNow(address, input, submitOpts)
+          : await opts.executor.submitNow(address, input);
+        taskId = immediateTask.id;
+      } else {
+        const res = submitOpts
+          ? await opts.executor.submit(address, input, submitOpts)
+          : await opts.executor.submit(address, input);
+        taskId = res.taskId;
+      }
       replayOpts?.onEvent?.({ type: "execute_submitted", address, taskId, isReplay: true });
-      const task = await waitTaskWithObservability({
-        executor: opts.executor,
-        taskId,
-        address,
-        timeoutMs: waitTimeoutMs,
-        signal: replayOpts?.signal,
-        onEvent: replayOpts?.onEvent,
-      });
+      const task =
+        immediateTask && isTerminal(immediateTask.status)
+          ? immediateTask
+          : await waitTaskWithObservability({
+              executor: opts.executor,
+              taskId,
+              address,
+              timeoutMs: waitTimeoutMs,
+              signal: replayOpts?.signal,
+              onEvent: replayOpts?.onEvent,
+            });
       const status = task?.status === "succeeded" ? "succeeded" : task?.status === "unknown" ? "unknown" : "failed";
       const step = {
         address,
@@ -274,8 +321,9 @@ export function createRouter(opts: RouterOptions): AigcRouter {
 
     async run(request: RouterRequest): Promise<RunResult> {
       const startedAt = Date.now();
+      const activeCatalog = catalogFor(request);
       const plan = await runPlan({
-        catalog,
+        catalog: activeCatalog,
         llm: request.llm ?? opts.llm,
         request,
         policy,
@@ -318,20 +366,42 @@ export function createRouter(opts: RouterOptions): AigcRouter {
       let fallbackUsed = 0;
 
       while (true) {
-        const currentDef = catalog.resolve(currentPlan.address)?.def;
+        const currentDef = activeCatalog.resolve(currentPlan.address)?.def;
         const waitTimeoutMs = resolveWaitTimeoutMs(request.waitTimeoutMs, currentDef, policy.defaultWaitTimeoutMs);
+        const attemptClientReqId =
+          request.clientRequestId !== undefined
+            ? fallbackUsed === 0
+              ? request.clientRequestId
+              : `${request.clientRequestId}:fb${fallbackUsed}`
+            : undefined;
+        const submitOpts = buildSubmitOptions(request.executionScope, attemptClientReqId);
         const tExec = Date.now();
         request.onEvent?.({ type: "execute_start", address: currentPlan.address });
-        const { taskId } = await opts.executor.submit(currentPlan.address, currentPlan.input);
+        let taskId: string;
+        let immediateTask: Task | undefined;
+        if (dispatchMode === "submitNow" && typeof opts.executor.submitNow === "function") {
+          immediateTask = submitOpts
+            ? await opts.executor.submitNow(currentPlan.address, currentPlan.input, submitOpts)
+            : await opts.executor.submitNow(currentPlan.address, currentPlan.input);
+          taskId = immediateTask.id;
+        } else {
+          const res = submitOpts
+            ? await opts.executor.submit(currentPlan.address, currentPlan.input, submitOpts)
+            : await opts.executor.submit(currentPlan.address, currentPlan.input);
+          taskId = res.taskId;
+        }
         request.onEvent?.({ type: "execute_submitted", address: currentPlan.address, taskId });
-        const task = await waitTaskWithObservability({
-          executor: opts.executor,
-          taskId,
-          address: currentPlan.address,
-          timeoutMs: waitTimeoutMs,
-          signal: request.signal,
-          onEvent: request.onEvent,
-        });
+        const task =
+          immediateTask && isTerminal(immediateTask.status)
+            ? immediateTask
+            : await waitTaskWithObservability({
+                executor: opts.executor,
+                taskId,
+                address: currentPlan.address,
+                timeoutMs: waitTimeoutMs,
+                signal: request.signal,
+                onEvent: request.onEvent,
+              });
 
         if (task?.status === "succeeded") {
           const step = {
@@ -421,7 +491,7 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         fallbackUsed += 1;
 
         const nextPlan = await compileForAddress({
-          catalog,
+          catalog: activeCatalog,
           llm,
           address: nextAddress,
           fallbacks: fallbackQueue.filter((a) => !tried.has(a)),

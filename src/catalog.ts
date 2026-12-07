@@ -36,6 +36,11 @@ export class CapabilityCatalog {
     return this.byId.get(id);
   }
 
+  /** 按请求级白名单返回交集视图（不修改原目录） */
+  narrow(enabledCapabilityIds: readonly string[]): CapabilityCatalog {
+    return new CapabilityCatalog(this.defs, { enabledCapabilityIds: [...enabledCapabilityIds] });
+  }
+
   resolve(address: string): { def: CapabilityDef; scenario?: string; canonicalAddress: string } | undefined {
     const { id, scenario } = parseAddress(address);
     const def = this.byId.get(id);
