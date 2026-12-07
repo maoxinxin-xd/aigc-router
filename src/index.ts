@@ -28,6 +28,9 @@ export type {
 } from "./llm/types.js";
 export type {
   AssetKind,
+  BeforeDispatchContext,
+  BeforeDispatchDecision,
+  CanFallbackContext,
   CapabilityCatalogFilter,
   CapabilityRoutingHint,
   CapabilityUiHint,
@@ -45,6 +48,7 @@ export type {
   RouterDispatchMode,
   RouterEvent,
   RouterExecutor,
+  RouterLlmUsageEvent,
   RouterOptions,
   RouterPolicy,
   RouterRequest,

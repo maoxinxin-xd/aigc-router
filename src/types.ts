@@ -225,6 +225,47 @@ export interface RouterExecutor {
   off?(event: "update", listener: (task: Task) => void): unknown;
 }
 
+export interface BeforeDispatchContext {
+  address: string;
+  capabilityId: string;
+  scenario?: string;
+  input: Record<string, unknown>;
+  executionScope?: TaskScope;
+  clientRequestId?: string;
+  isReplay: boolean;
+  /** 动态 run() 场景下的 Fallback 序号（主选为 0，第 1 次切换备选为 1） */
+  fallbackIndex: number;
+  /** 动态 plan/dispatch/run 时传入原始请求；replay / dispatchReplay 时省略 */
+  request?: RouterRequest;
+}
+
+export interface BeforeDispatchDecision {
+  /** 合并追加到提交给 async-exec 的 executionScope（如按最终选中的 capabilityId 分配并锁定 channelId） */
+  executionScope?: TaskScope;
+  /** 可选覆盖/微调原生输入参数 */
+  input?: Record<string, unknown>;
+  /** 可选覆盖幂等请求 ID */
+  clientRequestId?: string;
+  /** 显式中止本次派发（不调用 async-exec，返回 status="failed"） */
+  abort?: { code: string; message: string; issues?: string[] };
+}
+
+export interface CanFallbackContext {
+  address: string;
+  nextAddress: string;
+  error?: TaskError;
+  fallbackUsed: number;
+  request: RouterRequest;
+}
+
+export interface RouterLlmUsageEvent {
+  stage: "route" | "compile" | "repair";
+  usage: LlmUsage;
+  durationMs: number;
+  address?: string;
+  executionScope?: TaskScope;
+}
+
 export interface RouterOptions extends CapabilityCatalogFilter {
   /** 已注册好能力的 async-exec Executor 实例（若只调 plan() 可省略） */
   executor?: RouterExecutor;
@@ -240,6 +281,20 @@ export interface RouterOptions extends CapabilityCatalogFilter {
   llm: LlmAdapter;
   /** Step 1 路由前的可选动态粗排钩子（缩小海量能力目录上下文） */
   prefilter?: (request: RouterRequest, defs: readonly CapabilityDef[]) => readonly CapabilityDef[];
+  /**
+   * 真正调用 executor 提交之前的钩子（覆盖 dispatch / dispatchReplay / run / Fallback / replay）：
+   * 适用于在模型最终确定（或 Fallback 切换）后动态分配 channelId、做按量计费预检或策略拦截。
+   */
+  beforeDispatch?: (
+    ctx: BeforeDispatchContext,
+  ) => Promise<BeforeDispatchDecision | void> | BeforeDispatchDecision | void;
+  /**
+   * 可选容灾裁决钩子：仅在通过防双扣硬红线（明确未扣费）后触发，可按租户/预算/渠道健康度决定是否允许切换至 nextAddress。
+   * 返回 false 时阻止 Fallback。
+   */
+  canFallback?: (ctx: CanFallbackContext) => Promise<boolean> | boolean;
+  /** 每次路由/拼参/自修复 LLM 调用产出 usage 时的回调（便于成本归集与监控） */
+  onLlmUsage?: (event: RouterLlmUsageEvent) => void;
   /** 全局路由偏好提示（注入 Step 1 系统提示词，无需修改源码） */
   routeHints?: string;
   /** 全局拼参偏好提示（注入 Step 2 系统提示词，如业务术语与默认风格约定） */

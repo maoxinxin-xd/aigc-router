@@ -2,6 +2,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)（0.x 阶段次版本号可能包含不兼容变更）。
 
+## [0.5.0] — 2026-12-07
+
+### 新增 / Added
+
+- **调度与计费控制钩子（`RouterOptions`）**：
+  - 新增 `beforeDispatch`：在 `dispatch()`、`dispatchReplay()`、`replay()` 以及 `run()`（含每次 Fallback 尝试）提交至执行器之前调用；支持注入/覆写 `executionScope`（例如按能力与租户动态绑定上游渠道 `channelId`）、覆写 `clientRequestId` 或拦截拒绝执行（`abort`）。
+  - 新增 `canFallback`：严格在内置防双扣硬红线（`acceptedByUpstream !== true && acceptedByUpstream !== "unknown"`）通过之后调用，允许网关按熔断器、租户策略或预算决定是否放行跨能力 Fallback，绝无法绕过防双扣保护。
+  - 新增 `onLlmUsage`：在 `route` / `compile` / `repair` 阶段每次 LLM 调用结束后上报模型名、token 用量与耗时（异常自动隔离），便于精准核算路由层成本。
+  - 导出对应类型 `BeforeDispatchContext`、`BeforeDispatchDecision`、`CanFallbackContext`、`RouterLlmUsageEvent`。
+
 ## [0.4.0] — 2026-12-07
 
 ### 新增 / Added

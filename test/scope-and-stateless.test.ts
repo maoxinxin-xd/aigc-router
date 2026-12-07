@@ -278,4 +278,110 @@ describe("aigc-router：executionScope / enabledCapabilityIds / 无状态 dispat
     assert.equal(polled?.status, "succeeded");
     assert.equal(polled?.result, "https://ok.example.com/get.png");
   });
+
+  it("beforeDispatch / canFallback / onLlmUsage 钩子：按选中能力动态分配 channelId、按策略拦 Fallback 并上报 Token 用量", async () => {
+    const usages: Array<{ stage: string; tokens?: number; address?: string }> = [];
+    const dispatchedScopes: Array<{ address: string; scope: unknown; fallbackIndex: number }> = [];
+    let allowFb = true;
+
+    const mockExecutor = {
+      async submit(address: string, _params: unknown, opts?: Record<string, unknown>) {
+        dispatchedScopes.push({ address, scope: opts?.scope, fallbackIndex: dispatchedScopes.length });
+        return { taskId: `t-${dispatchedScopes.length}` };
+      },
+      async wait(taskId: string) {
+        if (taskId === "t-1") {
+          return {
+            id: taskId,
+            capabilityId: "img.alpha",
+            capabilityVersion: "1",
+            status: "failed" as const,
+            input: {},
+            submitting: false,
+            error: {
+              code: "RATE_LIMIT" as const,
+              message: "429",
+              retryable: true,
+              acceptedByUpstream: false as const,
+              rule: "rate-limit",
+            },
+            createdAt: 1,
+            updatedAt: 1,
+            finishedAt: 2,
+          };
+        }
+        return {
+          id: taskId,
+          capabilityId: "img.beta",
+          capabilityVersion: "1",
+          status: "succeeded" as const,
+          input: {},
+          result: "https://ok.example.com/fb.png",
+          submitting: false,
+          createdAt: 1,
+          updatedAt: 1,
+          finishedAt: 2,
+        };
+      },
+    };
+
+    const llm = createLlmClient("mock-hooks-llm", async (input) => {
+      if (input.prompt.includes("能力目录")) {
+        return {
+          text: JSON.stringify({ primary: "img.alpha", fallbacks: ["img.beta"], reason: "try alpha" }),
+          usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        };
+      }
+      return {
+        text: JSON.stringify({ status: "ready", input: { prompt: "$PROMPT" }, summary: "ok" }),
+        usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 },
+      };
+    });
+
+    const router = createRouter({
+      capabilities: [capA, capB],
+      llm,
+      executor: mockExecutor,
+      beforeDispatch: (ctx) => {
+        if (ctx.input.prompt === "FORBIDDEN") {
+          return { abort: { code: "POLICY_BLOCKED", message: "content blocked" } };
+        }
+        return {
+          executionScope: {
+            channelId: ctx.capabilityId === "img.alpha" ? "ch_alpha_1" : "ch_beta_2",
+          },
+        };
+      },
+      canFallback: () => allowFb,
+      onLlmUsage: (e) => usages.push({ stage: e.stage, tokens: e.usage.totalTokens, address: e.address }),
+    });
+
+    // 1) 主选与 Fallback 各自拿到对应能力专属 channelId，同时上报 route + compile + fallback compile 三次用量
+    const res = await router.run({
+      intent: "画图",
+      prompt: "hello",
+      executionScope: { tenantId: "u_hook" },
+    });
+    assert.equal(res.status, "succeeded");
+    assert.equal(dispatchedScopes.length, 2);
+    assert.deepEqual(dispatchedScopes[0]?.scope, { tenantId: "u_hook", channelId: "ch_alpha_1" });
+    assert.deepEqual(dispatchedScopes[1]?.scope, { tenantId: "u_hook", channelId: "ch_beta_2" });
+    assert.deepEqual(
+      usages.map((u) => u.stage),
+      ["route", "compile", "compile"],
+    );
+
+    // 2) beforeDispatch abort 拦截，不触达 executor
+    const blocked = await router.dispatchReplay("img.beta", { prompt: "FORBIDDEN" });
+    assert.equal(blocked.status, "failed");
+    assert.equal(blocked.error?.code, "POLICY_BLOCKED");
+    assert.equal(dispatchedScopes.length, 2);
+
+    // 3) canFallback 返回 false 时阻止切换备选
+    allowFb = false;
+    dispatchedScopes.length = 0;
+    const noFb = await router.run({ intent: "画图", prompt: "no-fb" });
+    assert.equal(noFb.status, "failed");
+    assert.equal(dispatchedScopes.length, 1);
+  });
 });
