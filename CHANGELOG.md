@@ -2,6 +2,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)（0.x 阶段次版本号可能包含不兼容变更）。
 
+## [0.4.0] — 2026-12-07
+
+### 新增 / Added
+
+- **零 LLM 无状态非阻塞重放与任务控制**：
+  - `AigcRouter` 新增 `dispatchReplay(address, input, opts?)`：零 LLM 成本，经本地 Schema 校验后按 `dispatchMode`（`"submitNow"` 优先）非阻塞提交至 `async-exec`，直接返回 `{ status: "submitted", taskId, task }`，支撑无状态 pinned 节点与模板重放。
+  - `AigcRouter` 新增 `pollTask(taskId, opts?)`（优先调用 `executor.pollOnce`，未实现时降级 `executor.get`）与 `cancelTask(taskId)`（透传 `executor.cancel`）。
+  - `RouterExecutor` 新增可选 `get?(taskId)`，完整对齐 `@miragari/async-exec >= 0.5.0`。
+
 ## [0.3.0] — 2026-12-07
 
 ### 新增 / Added

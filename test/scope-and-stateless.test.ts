@@ -179,4 +179,103 @@ describe("aigc-router：executionScope / enabledCapabilityIds / 无状态 dispat
     assert.equal(replayRes.status, "succeeded");
     assert.deepEqual(submittedOpts[2], { address: "img.beta", opts: { scope: { tenantId: "t2" }, clientRequestId: "rep-1" } });
   });
+
+  it("dispatchReplay / pollTask / cancelTask 构成零 LLM 无状态非阻塞闭环", async () => {
+    let llmCalls = 0;
+    const llm = createLlmClient("never-called", async () => {
+      llmCalls++;
+      return { text: "{}" };
+    });
+
+    const store = new MemoryStore();
+    let pollCount = 0;
+    const executor = await createExecutor(
+      {
+        store,
+        mode: "stateless",
+        configProvider: () => "https://stateless.example.com",
+        secrets: () => "sk-test",
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/jobs")) return jsonRes(200, { id: "rm-pin-1" });
+          pollCount++;
+          if (pollCount === 1) return jsonRes(200, { status: "running" });
+          return jsonRes(200, { status: "done", out: { url: "https://cdn.example.com/pinned.png" } });
+        },
+      },
+      [capA, capB],
+    );
+
+    const router = createRouter({ capabilities: [capA, capB], llm, executor, dispatchMode: "submitNow" });
+
+    // 1) 参数校验失败时优雅返回 failed，不调用上游也不调用 LLM
+    const invalid = await router.dispatchReplay("img.alpha", {});
+    assert.equal(invalid.status, "failed");
+    assert.equal(invalid.error?.code, "VALIDATION_FAILED");
+    assert.equal(llmCalls, 0);
+
+    // 2) 合法参数零 LLM 非阻塞提交，立即拿到 running + remoteId
+    const events: string[] = [];
+    const dispatched = await router.dispatchReplay(
+      "img.alpha",
+      { prompt: "cat" },
+      {
+        executionScope: { tenantId: "u_pin" },
+        clientRequestId: "wf:node_1",
+        onEvent: (e) => events.push(e.type),
+      },
+    );
+    assert.equal(dispatched.status, "submitted");
+    assert.equal(dispatched.task?.status, "running");
+    assert.equal(dispatched.task?.remoteId, "rm-pin-1");
+    assert.deepEqual(events, ["execute_start", "execute_submitted"]);
+    assert.equal(llmCalls, 0);
+
+    // 3) pollTask 懒轮询：首次仍 running，第二次 succeeded
+    const t1 = await router.pollTask(dispatched.taskId!, { force: true });
+    assert.equal(t1?.status, "running");
+    const t2 = await router.pollTask(dispatched.taskId!, { force: true });
+    assert.equal(t2?.status, "succeeded");
+    assert.deepEqual(t2?.result, { url: "https://cdn.example.com/pinned.png" });
+
+    // 4) cancelTask 取消另一个在途任务
+    const dispatched2 = await router.dispatchReplay("img.alpha", { prompt: "dog" }, { clientRequestId: "wf:node_2" });
+    assert.equal(dispatched2.status, "submitted");
+    await router.cancelTask(dispatched2.taskId!);
+    const afterCancel = await router.pollTask(dispatched2.taskId!, { force: true });
+    assert.equal(afterCancel?.status, "cancelled");
+  });
+
+  it("pollTask 在底层 executor 仅实现 get 时自动降级", async () => {
+    const llm = createLlmClient("noop", async () => ({ text: "{}" }));
+    const router = createRouter({
+      capabilities: [capB],
+      llm,
+      executor: {
+        async submit() {
+          return { taskId: "t-get" };
+        },
+        async wait() {
+          return undefined;
+        },
+        async get(taskId) {
+          return {
+            id: taskId,
+            capabilityId: "img.beta",
+            capabilityVersion: "1",
+            status: "succeeded",
+            input: {},
+            result: "https://ok.example.com/get.png",
+            submitting: false,
+            createdAt: 1,
+            updatedAt: 2,
+            finishedAt: 2,
+          };
+        },
+      },
+    });
+    const polled = await router.pollTask("t-get");
+    assert.equal(polled?.status, "succeeded");
+    assert.equal(polled?.result, "https://ok.example.com/get.png");
+  });
 });

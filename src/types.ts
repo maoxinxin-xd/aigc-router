@@ -217,6 +217,8 @@ export interface RouterExecutor {
   submitNow?(address: string, params: unknown, opts?: SubmitOptions): Promise<Task>;
   /** 可选：无状态按需懒轮询（async-exec >=0.5.0） */
   pollOnce?(taskId: string, opts?: PollOnceOptions): Promise<Task | undefined>;
+  /** 可选：查询任务最新快照（无状态只读回退） */
+  get?(taskId: string): Promise<Task | undefined>;
   wait(taskId: string, opts?: { timeoutMs?: number }): Promise<Task | undefined>;
   cancel?(taskId: string): Promise<unknown>;
   on?(event: "update", listener: (task: Task) => void): unknown;

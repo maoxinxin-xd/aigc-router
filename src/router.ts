@@ -1,4 +1,11 @@
-import { isTerminal, type CapabilityDef, type SubmitOptions, type Task, type TaskError } from "@miragari/async-exec/core";
+import {
+  isTerminal,
+  type CapabilityDef,
+  type PollOnceOptions,
+  type SubmitOptions,
+  type Task,
+  type TaskError,
+} from "@miragari/async-exec/core";
 import { CapabilityCatalog } from "./catalog.js";
 import { compileForAddress, runPlan } from "./planner.js";
 import type {
@@ -13,6 +20,7 @@ import type {
   UiCard,
 } from "./types.js";
 import { buildUiCards } from "./ui-cards.js";
+import { validateScenarioInput } from "./validator.js";
 import { createVault } from "./vault.js";
 
 const DEFAULT_FALLBACKABLE_RULES = [
@@ -133,6 +141,16 @@ export interface AigcRouter {
   plan(request: RouterRequest): Promise<PlanResult>;
   /** 规划并仅提交至 async-exec（立刻返回 taskId，不阻塞等待终态，适合长任务/异步工作流/无状态网关） */
   dispatch(request: RouterRequest): Promise<DispatchResult>;
+  /** 零 LLM 成本非阻塞提交：本地校验后直接将 (address, input) 提交至 async-exec 并立即返回（适合无状态 pinned 节点/模板重放） */
+  dispatchReplay(
+    address: string,
+    input: Record<string, unknown>,
+    opts?: ReplayOptions,
+  ): Promise<DispatchResult>;
+  /** 无状态按需懒轮询单次推进（优先调用 executor.pollOnce，未实现时降级 executor.get） */
+  pollTask(taskId: string, opts?: PollOnceOptions): Promise<Task | undefined>;
+  /** 取消在途的 async-exec 任务（若底层 executor 支持 cancel） */
+  cancelTask(taskId: string): Promise<unknown>;
   /** 规划 + 执行 + 未扣费失败自动安全 Fallback（unknown 严格熔断） */
   run(request: RouterRequest): Promise<RunResult>;
   /** 零 LLM 成本原样重跑：直接复用之前已校验通过的 (address, input) */
@@ -243,6 +261,89 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         ...(task ? { task } : {}),
         trace: plan.trace,
       };
+    },
+
+    async dispatchReplay(
+      address: string,
+      input: Record<string, unknown>,
+      replayOpts?: ReplayOptions,
+    ): Promise<DispatchResult> {
+      const startedAt = Date.now();
+      const trace = {
+        totalDurationMs: 0,
+        vaultSummary: { promptLocked: false, assets: [] },
+        compileAttempts: [],
+        executionAttempts: [] as RunResult["trace"]["executionAttempts"],
+      };
+      if (!opts.executor) {
+        trace.totalDurationMs = Date.now() - startedAt;
+        return {
+          status: "failed",
+          address,
+          input,
+          error: { code: "NO_EXECUTOR", message: "未配置 async-exec executor，无法执行 dispatchReplay" },
+          trace,
+        };
+      }
+      const resolved = catalog.resolve(address);
+      if (resolved) {
+        const check = validateScenarioInput(resolved.def, resolved.scenario, input);
+        if (!check.ok) {
+          trace.totalDurationMs = Date.now() - startedAt;
+          return {
+            status: "failed",
+            address,
+            input,
+            error: {
+              code: "VALIDATION_FAILED",
+              message: `参数校验失败: ${check.issues.join("; ")}`,
+              issues: check.issues,
+            },
+            trace,
+          };
+        }
+      }
+      const submitOpts = buildSubmitOptions(replayOpts?.executionScope, replayOpts?.clientRequestId);
+      replayOpts?.onEvent?.({ type: "execute_start", address, isReplay: true });
+      let taskId: string;
+      let task: Task | undefined;
+      if (dispatchMode === "submitNow" && typeof opts.executor.submitNow === "function") {
+        task = submitOpts
+          ? await opts.executor.submitNow(address, input, submitOpts)
+          : await opts.executor.submitNow(address, input);
+        taskId = task.id;
+      } else {
+        const res = submitOpts
+          ? await opts.executor.submit(address, input, submitOpts)
+          : await opts.executor.submit(address, input);
+        taskId = res.taskId;
+      }
+      replayOpts?.onEvent?.({ type: "execute_submitted", address, taskId, isReplay: true });
+      trace.totalDurationMs = Date.now() - startedAt;
+      return {
+        status: "submitted",
+        address,
+        input,
+        taskId,
+        ...(task ? { task } : {}),
+        trace,
+      };
+    },
+
+    async pollTask(taskId: string, pollOpts?: PollOnceOptions): Promise<Task | undefined> {
+      if (!opts.executor) return undefined;
+      if (typeof opts.executor.pollOnce === "function") {
+        return pollOpts ? await opts.executor.pollOnce(taskId, pollOpts) : await opts.executor.pollOnce(taskId);
+      }
+      if (typeof opts.executor.get === "function") {
+        return await opts.executor.get(taskId);
+      }
+      return undefined;
+    },
+
+    async cancelTask(taskId: string): Promise<unknown> {
+      if (!opts.executor || typeof opts.executor.cancel !== "function") return undefined;
+      return await opts.executor.cancel(taskId);
     },
 
     async replay(
