@@ -37,6 +37,7 @@ const DEFAULT_FALLBACKABLE_RULES = [
 
 const DEFAULT_POLICY: Required<RouterPolicy> = {
   maxRepairAttempts: 2,
+  maxUpstreamRepairAttempts: 2,
   maxFallbacks: 1,
   lockPromptByDefault: true,
   fallbackableRules: DEFAULT_FALLBACKABLE_RULES,
@@ -56,6 +57,43 @@ function resolveWaitTimeoutMs(
     return capDeadline;
   }
   return fallbackDefaultMs;
+}
+
+/**
+ * 判断一次失败是否属于「上游明确参数拒单（0 扣费安全）」、适合把原样报错回灌给拼参 LLM 自修重提：
+ * - 硬红线：仅当 `acceptedByUpstream === false` 时允许（上游已接单或 unknown 绝对禁止）；
+ * - 若带 HTTP 状态码，仅限 400 / 422（不把 401/402/403/404/429/5xx 当参数错误）；
+ * - 若未带 HTTP 状态码（自定义 Driver），仅限 VALIDATION / UPSTREAM_REJECTED / fix_input。
+ */
+function canSafeUpstreamRepair(err: TaskError | undefined): boolean {
+  if (!err || err.acceptedByUpstream !== false) return false;
+  if (err.httpStatus !== undefined) {
+    return err.httpStatus === 400 || err.httpStatus === 422;
+  }
+  return err.code === "VALIDATION" || err.code === "UPSTREAM_REJECTED" || err.nextAction === "fix_input";
+}
+
+function buildUpstreamRepairContext(
+  address: string,
+  attemptIndex: number,
+  maxAttempts: number,
+  history: Array<{ input: Record<string, unknown>; error: string }>,
+): string {
+  const rounds = history
+    .map(
+      (h, idx) =>
+        `### 第 ${idx + 1} 次提交失败\n- 已提交参数：\n\`\`\`json\n${JSON.stringify(h.input, null, 2)}\n\`\`\`\n- 上游原样报错：${h.error}`,
+    )
+    .join("\n\n");
+  return [
+    `上游参数校验拒单自修复（第 ${attemptIndex}/${maxAttempts} 次，能力：${address}；上游明确未接单未扣费）：`,
+    rounds,
+    "",
+    "修复要求：",
+    "1. 请仔细阅读上面「上游原样报错」的字面提示，针对性修正导致拒单的参数字段（例如补齐必需的联动字段 width/height、调整枚举值/分辨率/比例、或删去冲突参数）。",
+    "2. 严格遵守能力说明书的 JSON Schema，严禁编造 Schema 中不存在的字段。",
+    "3. 保持用户核心创作意图与保险箱占位符（如 $PROMPT / $IMG_1）完整不变。",
+  ].join("\n");
 }
 
 /**
@@ -620,15 +658,17 @@ export function createRouter(opts: RouterOptions): AigcRouter {
       const tried = new Set<string>([currentPlan.address]);
       const fallbackQueue = [...currentPlan.fallbacks];
       let fallbackUsed = 0;
+      let upstreamRepairUsed = 0;
+      let upstreamRepairHistory: Array<{ input: Record<string, unknown>; error: string }> = [];
 
       while (true) {
         const currentDef = activeCatalog.resolve(currentPlan.address)?.def;
         const waitTimeoutMs = resolveWaitTimeoutMs(request.waitTimeoutMs, currentDef, policy.defaultWaitTimeoutMs);
         const attemptClientReqId =
           request.clientRequestId !== undefined
-            ? fallbackUsed === 0
+            ? fallbackUsed === 0 && upstreamRepairUsed === 0
               ? request.clientRequestId
-              : `${request.clientRequestId}:fb${fallbackUsed}`
+              : `${request.clientRequestId}${fallbackUsed > 0 ? `:fb${fallbackUsed}` : ""}${upstreamRepairUsed > 0 ? `:ur${upstreamRepairUsed}` : ""}`
             : undefined;
         const pre = await runBeforeDispatch({
           address: currentPlan.address,
@@ -728,6 +768,84 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         }
 
         const err = task?.error;
+
+        // 优先：上游明确参数拒单（HTTP 400/422 且 acceptedByUpstream === false，0 扣费安全）→ 原样回灌报错让拼参 LLM 原地自修重提
+        const canUpstreamRepair =
+          !request.signal?.aborted &&
+          upstreamRepairUsed < policy.maxUpstreamRepairAttempts &&
+          canSafeUpstreamRepair(err);
+
+        if (canUpstreamRepair && err) {
+          const nextRepairIndex = upstreamRepairUsed + 1;
+          const repairReason = `上游参数拒单未扣费 (${err.httpStatus ?? err.code})，第 ${nextRepairIndex}/${policy.maxUpstreamRepairAttempts} 次回灌报错自修`;
+          const failStep = {
+            address: currentPlan.address,
+            taskId,
+            status: "failed" as const,
+            error: err,
+            upstreamRepairTriggered: true,
+            upstreamRepairReason: repairReason,
+            durationMs: Date.now() - tExec,
+          };
+          plan.trace.executionAttempts.push(failStep);
+          request.onEvent?.({ type: "execute_done", step: failStep });
+
+          upstreamRepairUsed = nextRepairIndex;
+          upstreamRepairHistory.push({
+            input: currentPlan.placeholderInput,
+            error: err.hint ? `${err.message}（提示：${err.hint}）` : err.message,
+          });
+
+          const beforeCompileLen = plan.trace.compileAttempts.length;
+          const repairedPlan = await compileForAddress({
+            catalog: activeCatalog,
+            llm,
+            address: currentPlan.address,
+            fallbacks: currentPlan.fallbacks,
+            request,
+            vault,
+            policy,
+            trace: plan.trace,
+            startedAt,
+            compileHints: [opts.compileHints, request.compileHints].filter(Boolean).join("\n").trim() || undefined,
+            extraContext: buildUpstreamRepairContext(
+              currentPlan.address,
+              upstreamRepairUsed,
+              policy.maxUpstreamRepairAttempts,
+              upstreamRepairHistory,
+            ),
+            isUpstreamRepair: true,
+          });
+          emitLlmUsage(plan.trace, beforeCompileLen, false, request.executionScope);
+
+          if (repairedPlan.status === "ready") {
+            currentPlan = repairedPlan;
+            continue;
+          }
+          if (repairedPlan.status === "need_input") {
+            plan.trace.totalDurationMs = Date.now() - startedAt;
+            return {
+              status: "need_input",
+              needInput: repairedPlan,
+              address: repairedPlan.address,
+              summary: repairedPlan.summary,
+              trace: plan.trace,
+            };
+          }
+          plan.trace.totalDurationMs = Date.now() - startedAt;
+          return {
+            status: "failed",
+            plan: currentPlan,
+            address: currentPlan.address,
+            input: currentPlan.input,
+            summary: currentPlan.summary,
+            taskId,
+            task,
+            error: err,
+            trace: plan.trace,
+          };
+        }
+
         const canFallback =
           !request.signal?.aborted &&
           allowFallback &&
@@ -807,6 +925,8 @@ export function createRouter(opts: RouterOptions): AigcRouter {
         }
 
         currentPlan = nextPlan;
+        upstreamRepairUsed = 0;
+        upstreamRepairHistory = [];
       }
     },
   };

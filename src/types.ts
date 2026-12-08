@@ -98,6 +98,9 @@ export interface ExecutionAttemptTrace {
   taskId?: string;
   status: "succeeded" | "failed" | "unknown";
   error?: TaskError;
+  /** 本次失败后是否触发了上游拒单参数自修复重试（仅在 acceptedByUpstream === false 时可能为 true） */
+  upstreamRepairTriggered?: boolean;
+  upstreamRepairReason?: string;
   fallbackTriggered?: boolean;
   fallbackReason?: string;
   durationMs: number;
@@ -186,8 +189,10 @@ export interface ReplayOptions {
 }
 
 export interface RouterPolicy {
-  /** 校验失败时最多让 LLM 自修的次数，默认 2 */
+  /** 本地 Schema / 占位符校验失败时最多让 LLM 自修的次数，默认 2 */
   maxRepairAttempts?: number;
+  /** 上游明确参数拒单（HTTP 400/422 且 acceptedByUpstream === false，0 扣费安全）时，把原样报错回灌给拼参 LLM 自修并重提的最大次数，默认 2 */
+  maxUpstreamRepairAttempts?: number;
   /** 未扣费失败时最多自动切换备选能力的次数，默认 1 */
   maxFallbacks?: number;
   /** 默认是否锁定用户原始 prompt 不被 AI 改写，默认 true */

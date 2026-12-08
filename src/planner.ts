@@ -174,6 +174,14 @@ export async function runPlan(opts: {
       });
     } catch (e) {
       trace.totalDurationMs = Date.now() - startedAt;
+      if (signal?.aborted) {
+        return {
+          status: "failed",
+          message: "请求已取消（Aborted）",
+          issues: ["Aborted"],
+          trace,
+        };
+      }
       return {
         status: "failed",
         message: `路由阶段调用 LLM 失败：${e instanceof Error ? e.message : String(e)}`,
@@ -252,8 +260,10 @@ export async function compileForAddress(opts: {
   startedAt: number;
   extraContext?: string;
   compileHints?: string;
+  /** 是否属于上游 400/422 拒单触发的参数自修复重编译 */
+  isUpstreamRepair?: boolean;
 }): Promise<PlanResult> {
-  const { catalog, llm, address, fallbacks, request, vault, policy, trace, startedAt, extraContext, compileHints } = opts;
+  const { catalog, llm, address, fallbacks, request, vault, policy, trace, startedAt, extraContext, compileHints, isUpstreamRepair } = opts;
   const resolved = catalog.resolve(address);
   if (!resolved) {
     trace.totalDurationMs = Date.now() - startedAt;
@@ -284,7 +294,7 @@ export async function compileForAddress(opts: {
       return { status: "failed", address: resolved.canonicalAddress, message: "请求已取消（Aborted）", issues: ["Aborted"], trace };
     }
     const t0 = Date.now();
-    emit?.({ type: "compile_start", attempt, address: resolved.canonicalAddress, isRepair: attempt > 1 });
+    emit?.({ type: "compile_start", attempt, address: resolved.canonicalAddress, isRepair: attempt > 1 || Boolean(isUpstreamRepair) });
     let res;
     try {
       res = await llm.complete({
@@ -294,6 +304,10 @@ export async function compileForAddress(opts: {
         signal,
       });
     } catch (e) {
+      trace.totalDurationMs = Date.now() - startedAt;
+      if (signal?.aborted) {
+        return { status: "failed", address: resolved.canonicalAddress, message: "请求已取消（Aborted）", issues: ["Aborted"], trace };
+      }
       const msg = e instanceof Error ? e.message : String(e);
       trace.compileAttempts.push({
         attempt,
@@ -302,7 +316,6 @@ export async function compileForAddress(opts: {
         issues: [msg],
         durationMs: Date.now() - t0,
       });
-      trace.totalDurationMs = Date.now() - startedAt;
       return { status: "failed", address: resolved.canonicalAddress, message: `拼参阶段调用 LLM 失败：${msg}`, issues: [msg], trace };
     }
 
