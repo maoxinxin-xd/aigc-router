@@ -2,6 +2,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)（0.x 阶段次版本号可能包含不兼容变更）。
 
+## [0.6.0] — 2026-12-09
+
+### 新增 / Added
+
+- 上游明确拒绝请求的参数错误（含 HTTP 400 / 422）可回传给 LLM 修正参数后重提。`maxUpstreamRepairAttempts` 控制重试次数，执行轨迹记录修复原因。
+- Feed upstream parameter errors, including HTTP 400 / 422, back to the LLM for repair and resubmission when the upstream explicitly rejected the request. `maxUpstreamRepairAttempts` sets the retry limit, and the execution trace records the reason.
+
+### 修复 / Fixed
+
+- 拼参时的请求取消返回取消状态。
+- Report cancellation during parameter compilation as an aborted request.
+
 ## [0.5.0] — 2026-12-07
 
 ### 新增 / Added
