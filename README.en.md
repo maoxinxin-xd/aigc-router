@@ -24,6 +24,14 @@ Instead of hand-coding brittle parameter adapters across dozens of AIGC vendors 
 npm install @miragari/async-exec @miragari/aigc-capabilities @miragari/aigc-router
 ```
 
+### GitHub builds
+
+```bash
+pnpm add "@miragari/aigc-router@github:maoxinxin-xd/aigc-router#dist"
+```
+
+After each push to `main`, GitHub Actions runs the release checks and publishes the compiled package to [`dist`](https://github.com/maoxinxin-xd/aigc-router/tree/dist). Failed checks leave the previous build in place. Install peer dependencies as described above. Update the dependency explicitly and commit the lockfile to pick up a newer build. The package’s `gitHead` identifies its source commit. Stable npm releases remain independent.
+
 ## Quick Start
 
 ```ts
